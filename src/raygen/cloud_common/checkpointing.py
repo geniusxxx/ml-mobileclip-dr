@@ -22,12 +22,12 @@ _logger = logging.getLogger(__name__)
 
 
 def get_or_create_checkpoint_dir(
-    base_dir: str = "/data", clean_dir: bool = False
+    base_dir: str = "/tmp", clean_dir: bool = False
 ) -> str:
     """Creates or returns the path to the checkpoint dir in the local fs.
 
     Args:
-        base_dir: Base directory in the local fs to use. Defaults to `/data` dir.
+        base_dir: Base directory in the local fs to use. Defaults to `/tmp` dir.
         clean_dir: Whether to clean up the checkpoints dir if exists.
 
     Returns: Path to the checkpoint directory where checkpoint.json is going to be created.
@@ -49,28 +49,26 @@ def get_or_create_checkpoint_dir(
 
 
 def recover_from_checkpoint(output_path):
-    """Check if we need to recover from a checkpoint."""
-    # Initialize S3 Client
-    s3_client = storage_utils.get_s3_client()
+    """Check if we need to recover from a checkpoint.
 
+    Local-only: read checkpoint from local filesystem when present.
+    """
     checkpointed_paths = []
+    # Use output directory's parent for checkpoint temp files
+    output_parent = os.path.dirname(output_path)
     local_checkpoint_file = os.path.join(
-        get_or_create_checkpoint_dir(clean_dir=True),
+        get_or_create_checkpoint_dir(base_dir=output_parent, clean_dir=True),
         CHECKPOINT_FILE,
     )
     remote_checkpoint_path = os.path.join(output_path, CHECKPOINT_FILE)
-    if storage_utils.file_exists(remote_checkpoint_path):
-        logging.info("Found checkpoint at: %s and will recover from it.", output_path)
-        # Download the checkpoint to local FS.
-        storage_utils.download_file(
-            s3_client=s3_client,
-            s3_url=remote_checkpoint_path,
-            local_path=local_checkpoint_file,
-        )
-        # load the checkpoint
-        with open(local_checkpoint_file, "r") as fin:
+
+    # Local mode: read checkpoint directly if it exists
+    if os.path.isfile(remote_checkpoint_path):
+        logging.info("Found local checkpoint at: %s and will recover from it.", remote_checkpoint_path)
+        with open(remote_checkpoint_path, "r") as fin:
             checkpoint_json = json.load(fin)
-        checkpointed_paths = checkpoint_json["input_paths"]
+        checkpointed_paths = checkpoint_json.get("input_paths", [])
+
     return remote_checkpoint_path, checkpointed_paths
 
 
@@ -94,25 +92,20 @@ class GlobalCounter:
         )
         root_logger = logging.getLogger(__name__)
         self.logger = root_logger
-        self.s3_client = storage_utils.get_s3_client()
+        # Local-only: no S3 client
+        self.s3_client = None
+        # Use output directory's parent for checkpoint temp files
+        output_parent = os.path.dirname(remote_checkpoint_path)
         self.local_checkpoint_file = os.path.join(
-            get_or_create_checkpoint_dir(), CHECKPOINT_FILE
+            get_or_create_checkpoint_dir(base_dir=output_parent), CHECKPOINT_FILE
         )
         self.remote_checkpoint_path = remote_checkpoint_path
         self.checkpoint_upload_freq = checkpoint_upload_freq
 
         # Recover state from remote checkpoint if exists.
-        if storage_utils.file_exists(remote_checkpoint_path):
-            # checkpoint.json might already exist in local fs if
-            # ray decides to place the GlobalCounter in head node
-            # where the entrypoint script runs. So we check that.
-            if not os.path.exists(self.local_checkpoint_file):
-                storage_utils.download_file(
-                    s3_client=self.s3_client,
-                    s3_url=remote_checkpoint_path,
-                    local_path=self.local_checkpoint_file,
-                )
-            with open(self.local_checkpoint_file, "r") as fin:
+        if os.path.isfile(remote_checkpoint_path):
+            # If a previous local checkpoint exists, read it
+            with open(remote_checkpoint_path, "r") as fin:
                 checkpoint_json = json.load(fin)
 
             self.checkpointed_input_paths = checkpoint_json["input_paths"]
@@ -192,13 +185,10 @@ class GlobalCounter:
             with open(self.local_checkpoint_file, "w") as fout:
                 json.dump(checkpoint_obj, fout, indent=4)
 
-            # Upload to S3
-            bucket, key = storage_utils.parse_s3_url(self.remote_checkpoint_path)
-            with open(self.local_checkpoint_file, "rb") as fobj:
-                storage_utils.upload_fileobj(
-                    s3_client=self.s3_client,
-                    fileobj=fobj,
-                    s3_bucket=bucket,
-                    s3_key=key,
-                )
-            self.logger.info("Updated checkpoint.")
+            # Local-only: also mirror to output directory for resume
+            try:
+                with open(self.remote_checkpoint_path, "w") as fout:
+                    json.dump(checkpoint_obj, fout, indent=4)
+            except Exception as e:
+                self.logger.warning("Failed to write local checkpoint to %s due to %s", self.remote_checkpoint_path, e)
+            self.logger.info("Updated local checkpoint.")

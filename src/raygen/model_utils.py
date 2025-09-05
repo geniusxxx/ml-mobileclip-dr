@@ -34,12 +34,15 @@ def open_clip_create_model_from_pretrained(
     # and will release the lock. Rest of the actors will
     # load the model from `model_cache_dir` without having
     # to download it.
-    model_cache_dir = "/tmp/raygen/model"
+    # Use a persistent cache directory instead of /tmp
+    model_cache_dir = os.path.expanduser("~/Projects/ml-mobileclip-dr/teacher_models")
 
     # Create the raygen model cache directory to download the model assets to.
     os.makedirs(model_cache_dir, exist_ok=True)
 
-    with filelock.FileLock("/tmp/raygen/model.lock"):
+    # Use lock file in the same directory as models
+    lock_file = os.path.join(model_cache_dir, "model.lock")
+    with filelock.FileLock(lock_file):
         if model_name.startswith("hf-hub"):
             model, transforms = open_clip.create_model_from_pretrained(
                 model_name,
@@ -52,6 +55,8 @@ def open_clip_create_model_from_pretrained(
             model, _, transforms = open_clip.create_model_and_transforms(
                 model_name=model_name,
                 pretrained=pretrained,
+                image_mean=[0.48145466, 0.4578275, 0.40821073],
+                image_std=[0.26862954, 0.26130258, 0.27577711],
                 cache_dir=model_cache_dir,
             )
     return model, transforms

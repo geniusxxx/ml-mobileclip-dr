@@ -17,7 +17,7 @@ import boto3
 import boto3.session
 import botocore
 import botocore.exceptions
-import notary_client.conductor as conductor  # TODO: OSS remove
+# import notary_client.conductor as conductor  # TODO: OSS remove (commented out for open source)
 import urllib3
 from boto3.s3.transfer import TransferConfig
 from google.cloud import storage as gstorage
@@ -28,8 +28,9 @@ from .retrying import retry
 _MiB: int = int(1024**2)
 _GiB: int = int(1024**3)
 
-_DEFAULT_AWS_REGION = "us-west-2"  # OSS remove
-_DEFAULT_AWS_PROFILE = "p8"  # OSS remove
+# Local-only default: disable implicit AWS profile/region to avoid accidental S3 usage
+_DEFAULT_AWS_REGION = None
+_DEFAULT_AWS_PROFILE = None
 
 AWS_DEFAULT_REGION_VARNAME: str = "AWS_DEFAULT_REGION"
 AWS_ACCESS_KEY_ID_VARNAME: str = "AWS_ACCESS_KEY_ID"
@@ -131,36 +132,30 @@ def aws_session_from_path(path) -> boto3.Session:
 
 
 def get_s3_client(path: str = None):
-    if path is None or path.startswith("s3"):
+    """Return an S3 client only when an explicit S3 path is provided.
+
+    For pure local runs, return None so callers can bypass S3 logic entirely.
+    """
+    if path and path.startswith("s3://"):
         s3_session = aws_session_from_env_vars()
-        s3_client = s3_session.client("s3")
-    elif path.startswith("conductor"):
-        # TODO: OSS remove
-        s3_client = conductor.get_s3_client()
-    else:
-        s3_session = aws_session_from_path(path)
-        s3_client = s3_session.client("s3")
-    return s3_client
+        return s3_session.client("s3")
+    return None
 
 
 def get_client(path: str = None):
-    if path is None or path.startswith("s3"):
+    if path and path.startswith("s3://"):
         s3_session = aws_session_from_env_vars()
         client = s3_session.client("s3")
-    elif path.startswith("conductor"):
-        # TODO: OSS remove
-        client = conductor.get_s3_client()
-    elif path.startswith("gs"):
+    elif path and path.startswith("gs"):
         project_name = parse_gs_project_name(path)
         client = gstorage.Client(project_name)
     else:
-        s3_session = aws_session_from_path(path)
-        client = s3_session.client("s3")
+        client = None
     return client
 
 
 def is_s3_path(path: str) -> bool:
-    return not path.startswith("gs")
+    return isinstance(path, str) and path.startswith("s3://")
 
 
 def parse_gs_project_name(path: str) -> str:

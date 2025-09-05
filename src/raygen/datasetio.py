@@ -22,6 +22,7 @@ import tarfile
 import time
 from io import BytesIO
 from typing import IO, Any, BinaryIO, Dict, List
+import shutil
 
 import jsonlines
 import numpy as np
@@ -37,7 +38,6 @@ from ray.actor import ActorHandle
 from raygen.cloud_common.storage_utils import (
     _MiB,
     download_fileobj,
-    download_file,
     get_client,
     is_s3_path,
     parse_remote_path,
@@ -159,6 +159,11 @@ class TarReader(ShardReader):
         buffer = io.BytesIO(fh.read())
         sample_key, sample = None, {}
         with tarfile.open(fileobj=buffer, mode="r") as tar:
+            # save tar logical path for better error logs
+            try:
+                self.tar_path = getattr(fh, "name", None)
+            except Exception:
+                self.tar_path = None
             for member in tar.getmembers():
                 if member.isfile():
                     # Assume an item is saved sequentially in the tar
@@ -173,7 +178,54 @@ class TarReader(ShardReader):
                             if content_ext == "url.txt":
                                 sample["url"] = fileobj.read().decode("utf-8")
                             elif content_ext == "txt":
-                                sample["text"] = fileobj.read().decode("utf-8")
+                                txt_content_bytes = fileobj.read()
+                                txt_content = None
+                                encodings_to_try = (
+                                    "utf-8",
+                                    "utf-8-sig",
+                                    "gb18030",
+                                    "gbk",
+                                    "cp936",
+                                    "cp1252",
+                                    "latin1",
+                                )
+                                for enc in encodings_to_try:
+                                    try:
+                                        txt_content = txt_content_bytes.decode(enc)
+                                        _logger.debug(
+                                            "Decoded txt with encoding=%s (member=%s)",
+                                            enc,
+                                            member.name,
+                                        )
+                                        break  # Stop on first successful decoding
+                                    except UnicodeDecodeError:
+                                        continue  # Try next encoding
+
+                                if txt_content is not None:
+                                    # Split by lines and filter out empty lines
+                                    captions = [
+                                        line.strip()
+                                        for line in txt_content.strip().split("\n")
+                                        if line.strip()
+                                    ]
+                                    if not captions:
+                                        _logger.warning(
+                                            "TXT file %s in shard %s is empty or contains only whitespace.",
+                                            member.name,
+                                            self.tar_path,
+                                        )
+                                    elif len(captions) == 1:
+                                        sample["text"] = captions[0]
+                                    else:
+                                        # Use first caption as main text, rest as synthetic text
+                                        sample["text"] = captions[0]
+                                        sample["syn_text"] = captions[1:]
+                                else:
+                                    _logger.warning(
+                                        "Could not decode txt file %s in shard %s with any of the attempted encodings.",
+                                        member.name,
+                                        self.tar_path,
+                                    )
                             elif content_ext == "jpg":
                                 sample["image"] = fileobj.read()
                             elif content_ext.endswith(
@@ -322,7 +374,24 @@ def create_paths(
     if path.endswith("info.json"):
         paths = create_paths_from_info_json(s3_client, path)
     else:
-        paths = wds.shardlists.expand_urls(path)
+        # Support list files with leading '@' explicitly here to avoid passing
+        # the literal '@...' path to workers.
+        if path.startswith("@"):
+            list_file = path[1:]
+            patterns: List[str] = []
+            with open(list_file, "r", encoding="utf-8") as fin:
+                for line in fin:
+                    pattern = line.strip()
+                    if not pattern or pattern.startswith("#"):
+                        continue
+                    if (pattern[0] in "\"'" and pattern[-1] == pattern[0]) and len(pattern) >= 2:
+                        pattern = pattern[1:-1]
+                    patterns.append(pattern)
+            paths = []
+            for patt in patterns:
+                paths.extend(wds.shardlists.expand_urls(patt))
+        else:
+            paths = wds.shardlists.expand_urls(path)
     return paths
 
 
@@ -435,16 +504,20 @@ def read_shard(s3_client, path) -> List[Dict[str, Any]]:
     """Read all the data from a single shard path."""
     data: List[Dict[str, Any]] = []
 
-    _logger.info("Downloading: %s to BytesIO object", path)
-    download_tik = time.perf_counter()
-    fileobj = download_fileobj(s3_client=s3_client, s3_url=path)
-    download_tok = time.perf_counter()
-    _logger.info(
-        "Downloaded: %s to BytesIO object. Duration: %.4f seconds",
-        path,
-        (download_tok - download_tik),
-    )
-    fileobj.seek(0)
+    # Local: open directly; S3: use download_fileobj
+    if is_s3_path(path):
+        _logger.info("Downloading: %s to BytesIO object", path)
+        download_tik = time.perf_counter()
+        fileobj = download_fileobj(s3_client=s3_client, s3_url=path)
+        download_tok = time.perf_counter()
+        _logger.info(
+            "Downloaded: %s to BytesIO object. Duration: %.4f seconds",
+            path,
+            (download_tok - download_tik),
+        )
+        fileobj.seek(0)
+    else:
+        fileobj = open(path, "rb")
 
     file_reader_f = get_reader(path)  # TODO(fartash): add support for key/rekey args
     file_reader_fh = file_reader_f.shard_iterator(fileobj)
@@ -492,6 +565,7 @@ class ShardWriter(metaclass=abc.ABCMeta):
         output_shard_name_format: str,
         bfloat16: bool,
         counter_actor: ActorHandle,
+        mirror_base_dir: str = None,
     ) -> None:
         """Initialize shard writer.
 
@@ -508,6 +582,8 @@ class ShardWriter(metaclass=abc.ABCMeta):
         self.output_shard_name_format = output_shard_name_format
         self.bfloat16 = bfloat16
         self.counter_actor = counter_actor
+        self.mirror_base_dir = mirror_base_dir
+        self._copied_meta_dirs = set()
 
     def write_shard(self, data, input_path: str):
         """Create a shard and write to output location."""
@@ -531,13 +607,45 @@ class ShardWriter(metaclass=abc.ABCMeta):
                 asizeof.asizeof(fileobj) / _MiB,
                 self.output_path,
             )
+            target_output_path = self.output_path
+            if shard_name_format == "orig":
+                input_dir = os.path.dirname(input_path)
+                if self.mirror_base_dir:
+                    try:
+                        rel_dir = os.path.relpath(input_dir, self.mirror_base_dir)
+                        if rel_dir == ".":
+                            rel_dir = ""
+                        target_output_path = (
+                            os.path.join(self.output_path, rel_dir)
+                            if rel_dir
+                            else self.output_path
+                        )
+                    except Exception:
+                        parent_dir = os.path.basename(input_dir)
+                        target_output_path = os.path.join(
+                            self.output_path, parent_dir
+                        )
+                else:
+                    parent_dir = os.path.basename(input_dir)
+                    target_output_path = os.path.join(self.output_path, parent_dir)
+
+                # Copy per-directory meta files once: nshards.txt, sample_nums.txt
+                if input_dir not in self._copied_meta_dirs:
+                    for meta_name in ("nshards.txt", "sample_nums.txt"):
+                        src_meta = os.path.join(input_dir, meta_name)
+                        if os.path.isfile(src_meta):
+                            os.makedirs(target_output_path, exist_ok=True)
+                            shutil.copy2(
+                                src_meta, os.path.join(target_output_path, meta_name)
+                            )
+                    self._copied_meta_dirs.add(input_dir)
             self._write_to_location(
-                output_path=self.output_path, shard_name=shard_name, fileobj=fileobj
+                output_path=target_output_path, shard_name=shard_name, fileobj=fileobj
             )
         # Ask the global counter actor to checkpoint (non-blocking)
         self.counter_actor.update_checkpoint.remote(
             input_path=input_path,
-            output_path=os.path.join(self.output_path, shard_name),
+            output_path=os.path.join(target_output_path, shard_name),
             num_uid=uid_counter,
         )
         return shard_name, uid_counter
@@ -573,7 +681,11 @@ class TarWriter(ShardWriter):
 
     def _process_item(self, item: Dict[str, Any]) -> Dict[str, Any]:
         """Convert an item to a dictionary of filetype to content for tarball writer."""
-        sample = {"__key__": item.pop("uid", None) or item.pop("id", None)}
+        sample_key = item.get("uid") or item.get("id")
+        if not sample_key:
+            raise ValueError("Missing uid/id for WebDataset __key__")
+        sample = {"__key__": sample_key}
+        item.setdefault("uid", sample_key)
         # url
         if "url" in item:
             sample["url.txt"] = item.pop("url")

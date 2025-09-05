@@ -98,7 +98,7 @@ class Model(metaclass=abc.ABCMeta):
         """Initialize the model and shard writer."""
         self.model_name = model_name
         self.pretrained = pretrained
-        self.s3_client = storage_utils.get_s3_client()
+        self.s3_client = None  # Local-only: no S3 client needed
         self.batch_size = batch_size
         self.total = 0
 
@@ -489,8 +489,11 @@ class EmbeddingModel(Model):
 
         valid_indices: List[int] = []
         num_texts: List[int] = []
-        image_emb_all = []
-        text_emb_all = []
+        # Accumulators across batches. We collect per-augmentation/per-caption lists,
+        # then concatenate across batches to form global [N, D] tensors per index.
+        image_emb_per_aug = None  # List[List[Tensor]] length == num_img_samples
+        text_emb_per_cap = None   # List[List[Tensor]] length grows to max_text_samples
+        param_augs_all = []
         start_idx = 0
         num_img_samples = None
         download_tik = time.perf_counter()
@@ -521,6 +524,7 @@ class EmbeddingModel(Model):
                 ) = self._get_tensors_from_items(batch, start=start_idx)
                 valid_indices.extend(batch_valid_indices)
                 num_texts.extend(batch_num_texts)
+                param_augs_all.extend(batch_tensors["param_aug"])
                 batch_image_tensors = batch_tensors["image"]
                 _, num_img_samples = batch_image_tensors.shape[:2]
                 # Move batch of images to device
@@ -535,12 +539,20 @@ class EmbeddingModel(Model):
                         img_emb, _, _ = model.forward(image=image)
                         image_embedding += [img_emb]
                     image_embedding = torch.cat(image_embedding, dim=1)
-                    image_emb_all += [image_embedding.cpu()]
+                    # Initialize per-augmentation collectors after seeing first batch
+                    if image_emb_per_aug is None:
+                        image_emb_per_aug = [[] for _ in range(num_img_samples)]
+                    image_emb_per_aug[img_idx].append(image_embedding.cpu())
 
                 del batch_image_tensors
 
                 # Compute text embeddings
                 max_text_samples = max(batch_tensors["total_num_texts"])
+                # Ensure per-caption collectors are initialized/sized
+                if text_emb_per_cap is None:
+                    text_emb_per_cap = [[] for _ in range(max_text_samples)]
+                elif len(text_emb_per_cap) < max_text_samples:
+                    text_emb_per_cap.extend([[] for _ in range(max_text_samples - len(text_emb_per_cap))])
                 for cap_idx in range(max_text_samples):
                     text_embedding = []
                     for j, model in enumerate(self.model):
@@ -548,10 +560,14 @@ class EmbeddingModel(Model):
                         _, t_emb, _ = model.forward(text=text)
                         text_embedding += [t_emb]
                     text_embedding = torch.cat(text_embedding, dim=1)
-                    text_emb_all += [text_embedding.cpu()]
+                    text_emb_per_cap[cap_idx].append(text_embedding.cpu())
 
                 del batch_tensors
             start_idx += len(batch)
+
+        # Concatenate across batches to obtain global ordering per index
+        image_emb_all = [torch.cat(xs, dim=0) for xs in image_emb_per_aug] if image_emb_per_aug else []
+        text_emb_all = [torch.cat(xs, dim=0) for xs in text_emb_per_cap] if text_emb_per_cap else []
 
         # Add generated synthetic captions to all valid records
         # TODO(Cem): Investigate writing the tarball here as an optimization.
@@ -565,9 +581,21 @@ class EmbeddingModel(Model):
                 dim=0,
             )
             item = data[item_idx]
-            item["image_emb{self.tag_suffix}"] = image_embedding.cpu().numpy()
+
+            # 1. Add image embedding to the item dictionary.
+            # This fixes the f-string bug and provides the key TarWriter expects.
+            item[f"image_emb{self.tag_suffix}"] = image_embedding.cpu()
+
+            # 2. Add augmentation parameters to the item dictionary.
+            # This provides the 'param_aug' key that TarWriter expects.
+            item["param_aug"] = param_augs_all[tensor_index]
+
             num_text = num_texts[tensor_index]
             num_text_cur = 0
+            
+            # 3. Collect, concatenate, and add all text embeddings to the item dictionary.
+            # This provides the 'text_emb' key that TarWriter expects.
+            text_embeddings_list = []
             for k, v in num_text:
                 text_embedding = torch.cat(
                     [
@@ -576,8 +604,12 @@ class EmbeddingModel(Model):
                     ],
                     dim=0,
                 )
-                item[f"{k}_emb{self.tag_suffix}"] = text_embedding.cpu().numpy()
+                text_embeddings_list.append(text_embedding.cpu())
                 num_text_cur += v
+            
+            if text_embeddings_list:
+                all_text_embeddings = torch.cat(text_embeddings_list, dim=0)
+                item[f"text_emb{self.tag_suffix}"] = all_text_embeddings
 
         tar_name, uid_counter = self.shard_writer.write_shard(data, input_path=path)
         self.total += uid_counter
@@ -646,7 +678,10 @@ def run(args):
 
             logging.info("Placement group %s is ready!", bundle)
 
-    output_path = _make_output_path(output_path=args.output, is_local_run=args.local)
+    if args.local and not getattr(args, "no_local_timestamp", False):
+        output_path = _make_output_path(output_path=args.output, is_local_run=True)
+    else:
+        output_path = args.output
     logging.info("Output path: %s", output_path)
 
     # Check if we need to recover from a checkpoint.
@@ -655,7 +690,7 @@ def run(args):
         output_path
     )
     # Materialize dataset
-    s3_client = storage_utils.get_s3_client()
+    s3_client = None  # Local-only: no S3 client needed
     paths = create_paths(s3_client=s3_client, path=args.input)
     if checkpointed_paths and len(checkpointed_paths) > 0:
         paths = set(paths) - set(checkpointed_paths)
@@ -692,6 +727,7 @@ def run(args):
         "output_path": output_path,
         "bfloat16": args.bfloat16,
         "counter_actor": counter_actor,
+        "mirror_base_dir": args.mirror_base_dir if hasattr(args, "mirror_base_dir") and args.mirror_base_dir else None,
     }
     if args.datagen_type == "caption":
         model = CaptionModel
@@ -857,6 +893,17 @@ if __name__ == "__main__":
         "`orig' saves the output with the same input name.",
     )
     parser.add_argument(
+        "--mirror-base-dir",
+        type=str,
+        default="",
+        help="Base input directory to mirror multi-level subpaths under --output when using --output-shard-name-format orig.",
+    )
+    parser.add_argument(
+        "--no-local-timestamp",
+        action="store_true",
+        help="When --local is set, disable auto appending UTC timestamp directories to --output.",
+    )
+    parser.add_argument(
         "--checkpoint-upload-freq",
         help="Frequency of uploading checkpoint to S3. Default: 1000 shards.",
         type=int,
@@ -877,8 +924,8 @@ if __name__ == "__main__":
 
     # Set ray runtime env variables that will be reflected on each worker
     env_vars = {k: v for k, v in os.environ.items() if k.startswith("AWS")}
+    # ray_runtime_env = {"env_vars": env_vars, "nsight": "default"}
     ray_runtime_env = {"env_vars": env_vars}
-
     logging.info("ray runtime env: %s", ray_runtime_env)
 
     initialize_ray(local=args.local, runtime_env=ray_runtime_env)

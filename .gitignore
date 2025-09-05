@@ -150,3 +150,5 @@ Sessionx.vim
 tags
 # Persistent undo
 [._]*.un~
+
+teacher_models/
